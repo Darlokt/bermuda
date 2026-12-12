@@ -1,5 +1,6 @@
 use rstest::rstest;
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use triangulation::face_triangulation::sweeping_line_triangulation;
@@ -107,6 +108,47 @@ fn test_triangulate_polygon_non_convex(
     let (triangles, points) = sweeping_line_triangulation(segments);
     let triangles_ = renumerate_triangles(&polygon, &points, &triangles);
     assert_eq!(triangles_, expected);
+}
+
+#[rstest]
+#[case::consecutive_merges(false)]
+#[case::obstructed_split(true)]
+fn test_sweep_diagonals(#[case] reflect: bool) {
+    let mut ring = vec![
+        Point::new_i(0, 1),
+        Point::new_i(-1, 1),
+        Point::new_i(0, 3),
+        Point::new_i(-2, 0),
+        Point::new_i(-1, 2),
+        Point::new_i(-3, 0),
+        Point::new_i(0, -1),
+    ];
+    if reflect {
+        // Reflect across y = -x and restore counterclockwise winding.
+        ring = ring.iter().rev().map(|p| Point::new(-p.y, -p.x)).collect();
+    }
+
+    let edges = calc_dedup_edges(std::slice::from_ref(&ring));
+    let (triangles, points) = sweeping_line_triangulation(edges);
+    let mut twice_area = 0.0;
+    let mut boundary = BTreeSet::new();
+    for t in triangles {
+        let (a, b, c) = (points[t.x], points[t.y], points[t.z]);
+        twice_area += ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs();
+        // Interior diagonals must cancel in opposite directions, leaving
+        // exactly the input boundary, independent of the triangulation.
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            if !boundary.remove(&(v, u)) {
+                assert!(boundary.insert((u, v)));
+            }
+        }
+    }
+    assert_eq!(twice_area, 9.0);
+    let expected = ring
+        .iter()
+        .copied()
+        .zip(ring.iter().copied().cycle().skip(1));
+    assert_eq!(boundary, expected.collect());
 }
 
 #[rstest]

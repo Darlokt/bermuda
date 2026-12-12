@@ -65,7 +65,7 @@ fn get_points_segments(segments: &[Segment]) -> PointToSegmentEndPoints {
 /// * `last_seen` - The most recently processed point on the sweep line
 /// * `left_segment` - The leftmost segment that bounds this interval
 /// * `right_segment` - The rightmost segment that bounds this interval
-/// * `polygons_list` - Collection of monotone polygons being constructed within this interval
+/// * `polygons_list` - One active polygon, or a left and right pair immediately after a merge
 ///
 /// # Notes
 ///
@@ -81,15 +81,6 @@ struct Interval {
 }
 
 impl Interval {
-    fn new(p: Point, left: Segment, right: Segment) -> Self {
-        Self {
-            last_seen: p,
-            left_segment: left,
-            right_segment: right,
-            polygons_list: Vec::new(),
-        }
-    }
-
     fn with_polygon(p: Point, left: Segment, right: Segment, polygon: MonotonePolygon) -> Self {
         let polygons_list = vec![polygon];
 
@@ -99,6 +90,34 @@ impl Interval {
             right_segment: right,
             polygons_list,
         }
+    }
+
+    /// Keep the left piece in this interval and return the right one.
+    fn split_off_right(&mut self, p: Point) -> MonotonePolygon {
+        let mut right_piece = if self.polygons_list.len() == 2 {
+            // Connect the previous merge directly to this split.
+            self.polygons_list.pop().unwrap()
+        } else {
+            let polygon = &mut self.polygons_list[0];
+            let right = *polygon.right.last().unwrap_or(&polygon.top);
+            // Prefer the existing diagonal from the right chain. Only left
+            // vertices swept since its start can touch or cross it.
+            let obstructed = polygon
+                .left
+                .iter()
+                .rev()
+                .take_while(|&&v| v < right)
+                .any(|&v| orientation(right, p, v) != Orientation::Clockwise);
+            if obstructed {
+                let left = *polygon.left.last().unwrap();
+                std::mem::replace(polygon, MonotonePolygon::new_top(left))
+            } else {
+                MonotonePolygon::new_top(right)
+            }
+        };
+        self.polygons_list[0].right.push(p);
+        right_piece.left.push(p);
+        right_piece
     }
 
     fn replace_segment(&mut self, old_segment: &Segment, new_segment: Segment) {
@@ -246,6 +265,25 @@ impl MonotonePolygonBuilder {
         self.segment_to_line.remove(&edge_right);
     }
 
+    // A merge leaves two pieces sharing its vertex. At the next boundary
+    // vertex, close the piece on that side while the diagonal is still
+    // visible. The opposite piece continues along the new boundary.
+    fn extend_boundary(&mut self, interval: &mut Interval, edge: &Segment, p: Point) {
+        let on_right = *edge == interval.right_segment;
+        if interval.polygons_list.len() == 2 {
+            let mut finished = interval.polygons_list.remove(if on_right { 1 } else { 0 });
+            finished.bottom = Some(p);
+            self.monotone_polygons.push(finished);
+        }
+
+        let polygon = &mut interval.polygons_list[0];
+        if on_right {
+            polygon.right.push(p);
+        } else {
+            polygon.left.push(p);
+        }
+    }
+
     fn process_merge_point(&mut self, p: Point, edge_left: Segment, edge_right: Segment) {
         let left_interval_ref = self
             .segment_to_line
@@ -273,38 +311,17 @@ impl MonotonePolygonBuilder {
             self.segment_to_line.remove(&edge_right);
             self.segment_to_line.remove(&edge_left);
 
-            left_interval_ref.borrow_mut().right_segment =
-                right_interval_ref.borrow().right_segment.clone();
+            let mut left = left_interval_ref.borrow_mut();
+            let mut right = right_interval_ref.borrow_mut();
+            self.extend_boundary(&mut left, &edge_left, p);
+            self.extend_boundary(&mut right, &edge_right, p);
+            left.polygons_list.append(&mut right.polygons_list);
+            left.last_seen = p;
+            left.right_segment = right.right_segment.clone();
 
-            #[cfg(debug_assertions)]
-            {
-                if !self
-                    .segment_to_line
-                    .contains_key(&right_interval_ref.borrow().right_segment)
-                {
-                    panic!("Segment not found in the map2");
-                }
-            }
-
-            self.segment_to_line.insert(
-                right_interval_ref.borrow().right_segment.clone(),
-                left_interval_ref.clone(),
-            );
-            left_interval_ref.borrow_mut().last_seen = p;
-
-            // Update polygons
-            if let Some(last_polygon) = left_interval_ref.borrow_mut().polygons_list.last_mut() {
-                last_polygon.right.push(p);
-            }
-            if let Some(first_polygon) = right_interval_ref.borrow_mut().polygons_list.first_mut() {
-                first_polygon.left.push(p);
-            }
-
-            // Move polygons from right interval to left interval
-            left_interval_ref
-                .borrow_mut()
-                .polygons_list
-                .append(&mut right_interval_ref.borrow_mut().polygons_list);
+            debug_assert!(self.segment_to_line.contains_key(&left.right_segment));
+            self.segment_to_line
+                .insert(left.right_segment.clone(), left_interval_ref.clone());
         } else {
             // This is the end point
             self.process_end_point(p, edge_left, edge_right, left_interval_ref);
@@ -325,38 +342,7 @@ impl MonotonePolygonBuilder {
 
         let mut interval = interval_ref.borrow_mut();
 
-        if interval.polygons_list.len() > 1 {
-            if edge_top == interval.right_segment {
-                // We are on right side of the interval
-                // End all polygons except the first one
-                for poly in interval.polygons_list.iter_mut().skip(1) {
-                    let mut polygon = poly.clone();
-                    polygon.bottom = Some(p);
-                    self.monotone_polygons.push(polygon);
-                }
-            } else {
-                // We are on left side of the interval
-                // End all polygons except the last one
-                if let Some((last, all_but_last)) = interval.polygons_list.split_last_mut() {
-                    for poly in all_but_last {
-                        let mut polygon = poly.clone();
-                        polygon.bottom = Some(p);
-                        self.monotone_polygons.push(polygon);
-                    }
-                    interval.polygons_list[0] = last.to_owned();
-                }
-            }
-            interval.polygons_list.truncate(1);
-        }
-
-        // Update the remaining polygon
-        if edge_top == interval.right_segment {
-            if let Some(polygon) = interval.polygons_list.first_mut() {
-                polygon.right.push(p);
-            }
-        } else if let Some(polygon) = interval.polygons_list.first_mut() {
-            polygon.left.push(p);
-        }
+        self.extend_boundary(&mut interval, &edge_top, p);
 
         self.segment_to_line
             .insert(edge_bottom.clone(), interval_ref.clone());
@@ -413,61 +399,21 @@ impl MonotonePolygonBuilder {
 
     fn process_split_point(&mut self, p: Point, edge_left: Segment, edge_right: Segment) {
         if let Some(interval) = self.find_interval_with_point(p) {
-            let right_segment = interval.borrow().right_segment.clone();
-            self.segment_to_line
-                .remove(&interval.borrow_mut().right_segment);
-            interval.borrow_mut().right_segment = edge_left.clone();
-            interval.borrow_mut().last_seen = p;
-            self.segment_to_line
-                .insert(edge_left.clone(), interval.clone());
+            let mut left = interval.borrow_mut();
+            let right_piece = left.split_off_right(p);
+            let right_segment = std::mem::replace(&mut left.right_segment, edge_left.clone());
+            left.last_seen = p;
+            self.segment_to_line.insert(edge_left, interval.clone());
 
-            let new_interval = Rc::new(RefCell::new(Interval::new(
+            let new_interval = Rc::new(RefCell::new(Interval::with_polygon(
                 p,
                 edge_right.clone(),
                 right_segment.clone(),
+                right_piece,
             )));
             self.segment_to_line
-                .insert(edge_right.clone(), new_interval.clone());
-            self.segment_to_line
-                .insert(right_segment, new_interval.clone());
-
-            if interval.borrow().polygons_list.len() == 1 {
-                let mut new_polygon = if interval.borrow().polygons_list[0].right.is_empty() {
-                    MonotonePolygon::new_top(interval.borrow().polygons_list[0].top)
-                } else {
-                    MonotonePolygon::new_top(
-                        *interval.borrow().polygons_list[0].right.last().unwrap(),
-                    )
-                };
-                new_polygon.left.push(p);
-                new_interval.borrow_mut().polygons_list.push(new_polygon);
-                interval.borrow_mut().polygons_list[0].right.push(p);
-            }
-            if interval.borrow().polygons_list.len() >= 2 {
-                interval.borrow_mut().polygons_list[0].right.push(p);
-                interval
-                    .borrow_mut()
-                    .polygons_list
-                    .last_mut()
-                    .unwrap()
-                    .left
-                    .push(p);
-                for polygon in interval
-                    .borrow()
-                    .polygons_list
-                    .iter()
-                    .skip(1)
-                    .take(interval.borrow().polygons_list.len() - 2)
-                {
-                    let mut poly = polygon.clone();
-                    poly.bottom = Some(p);
-                    self.monotone_polygons.push(poly);
-                }
-                if let Some(last_polygon) = interval.borrow_mut().polygons_list.pop() {
-                    new_interval.borrow_mut().polygons_list.push(last_polygon)
-                }
-                interval.borrow_mut().polygons_list.truncate(1);
-            }
+                .insert(edge_right, new_interval.clone());
+            self.segment_to_line.insert(right_segment, new_interval);
         } else {
             self.process_start_point(p, edge_left, edge_right);
         }
